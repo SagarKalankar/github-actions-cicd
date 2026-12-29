@@ -1,0 +1,67 @@
+name: pipeline
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  build:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - run: docker build --build-arg APP_VERSION=${GITHUB_SHA} -t ${{ steps.meta.outputs.image }} .
+      - uses: anchore/scan-action@v6
+        with:
+          image: ${{ steps.meta.outputs.image }}
+          fail-build: true
+          severity-cutoff: critical
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker push ${{ steps.meta.outputs.image }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with: {cluster_name: ci}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          docker pull ${{ needs.build.outputs.image }}
+          kind load docker-image ${{ needs.build.outputs.image }} --name ci
+          sed "s|IMAGE|${{ needs.build.outputs.image }}|" k8s.yaml | kubectl apply -f -
+          kubectl rollout status deployment/web --timeout=120s
+      - name: Smoke test
+        run: |
+          kubectl port-forward deployment/web 8000:8000 &
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 localhost:8000/healthz
