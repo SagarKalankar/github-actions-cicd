@@ -35,6 +35,7 @@ jobs:
           fail-build: true
           severity-cutoff: critical
           only-fixed: true
+          output-format: table
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
